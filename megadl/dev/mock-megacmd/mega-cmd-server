@@ -1,0 +1,2 @@
+#!/bin/bash
+exec -a mega-cmd-server python3 "$(dirname "$0")/mockmega.py" cmd-server "$@"
