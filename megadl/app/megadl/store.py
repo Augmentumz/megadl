@@ -37,13 +37,14 @@ MIGRATIONS = {
     "skipped": "TEXT NOT NULL DEFAULT '[]'",        # JSON list of unticked paths
     "files_skipped": "INTEGER NOT NULL DEFAULT 0",
     "order_mode": "TEXT",                            # NULL = use the setting
+    "manifest": "TEXT",                              # JSON file list, saved when done
 }
 
 JOB_FIELDS = (
     "link", "link_password", "dest_dir", "root_path", "name", "kind", "status",
     "desired", "total_bytes", "done_bytes", "files_total", "files_done",
     "error", "preexisting", "submitted_at", "completed_at",
-    "skipped", "files_skipped", "order_mode",
+    "skipped", "files_skipped", "order_mode", "manifest",
 )
 
 

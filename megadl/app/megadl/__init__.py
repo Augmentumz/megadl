@@ -1,3 +1,3 @@
 """MegaDL - a small web GUI around MEGAcmd for downloading mega.nz links."""
 
-__version__ = "1.2.1"
+__version__ = "1.3.1"

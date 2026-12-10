@@ -301,7 +301,9 @@ function updateRow(li, job) {
   setText(q(".where"), `to ${job.dest}`);
   q(".where").title = job.dest;
   setText(q(".job-pct"), job.total || job.status === "completed" ? `${Math.floor(job.percent)}%` : "", true);
-  setText(q(".job-error"), job.status === "failed" && job.error ? job.error : "");
+  const message = job.error && (job.status === "failed" || job.note) ? job.error : "";
+  setText(q(".job-error"), message);
+  q(".job-error").classList.toggle("note", !!job.note);
 
   const toggle = q('[data-act="toggle"]');
   const canPause = ACTIVE.has(job.status);
@@ -411,6 +413,7 @@ function togglePanel(job) {
           <button type="button" class="btn quiet" data-bulk="all">Select all</button>
           <button type="button" class="btn quiet" data-bulk="none">Select none</button>
         </div>
+        <button type="button" class="btn quiet files-refresh" data-refresh hidden>Refresh</button>
       </div>
       <p class="files-reading" hidden>MEGAcmd is still reading this folder…</p>
       <ul class="tree" role="list"></ul>`;
@@ -438,11 +441,31 @@ async function loadFiles(id) {
 }
 
 function fileLabel(f) {
+  if (f.state === "MISSING") return "Not in folder";
+  if (f.state === "SKIPPED") return "Skipped";
   if (!f.selected) return f.state === "CANCELLED" ? "Skipped" : "Not selected";
   if (f.in_line) return "In line";
   if (f.state === "PAUSED") return "Paused";
   if (f.state === "CANCELLED") return "Cancelled";
   return FILE_STATE[f.state] || f.state;
+}
+
+function finishedHint(data) {
+  if (!data.files.length) return data.location ? `Nothing from this download is in ${data.location}.` : "No files were downloaded.";
+  const count = (state) => data.files.filter((f) => f.state === state).length;
+  const done = count("COMPLETED");
+  const parts = [`${done} file${done === 1 ? "" : "s"} in ${data.location}.`];
+  const missing = count("MISSING");
+  if (missing) parts.push(`${missing} ${missing === 1 ? "is" : "are"} no longer there (moved or deleted).`);
+  if (count("SKIPPED")) parts.push(`${count("SKIPPED")} skipped.`);
+  if (count("FAILED")) parts.push(`${count("FAILED")} failed.`);
+  if (data.source === "disk") {
+    parts.push(data.preexisting
+      ? "Read from the folder, which already existed, so it may include files from elsewhere."
+      : "Read from the folder on disk.");
+  }
+  if (data.truncated) parts.push("Only the first 20,000 files are shown.");
+  return parts.join(" ");
 }
 
 function buildTree(files) {
@@ -465,9 +488,10 @@ function renderPanel(id, data) {
   if (!panel) return;
   panel.data = data;
   const el = panel.el;
-  el.querySelector(".files-hint").textContent = data.editable
-    ? "Untick files you don't want. They're held back, and dropped once the ticked files have finished."
-    : "This download has finished.";
+  el.classList.toggle("finished", !!data.finished);
+  el.querySelector(".files-hint").textContent = data.finished ? finishedHint(data)
+    : "Untick files you don't want. They're held back, and dropped once the ticked files have finished.";
+  el.querySelector("[data-refresh]").hidden = !data.finished;
   el.querySelector(".files-bulk").hidden = !data.editable || !data.files.length;
   el.querySelector(".files-reading").hidden = !(data.reading && !data.files.length);
   const order = el.querySelector("[data-order]");
@@ -548,7 +572,8 @@ function updateTree(panel, data) {
     if (!n) continue;
     n.cb.checked = f.selected;
     n.cb.disabled = !data.editable || f.state === "COMPLETED";
-    n.row.dataset.state = !f.selected ? "HELD" : f.in_line ? "INLINE" : f.state;
+    n.row.dataset.state = f.state === "MISSING" ? "MISSING"
+      : !f.selected ? "HELD" : f.in_line ? "INLINE" : f.state;
     n.row.style.setProperty("--frac", f.selected ? (Math.min(100, f.percent) / 100).toFixed(4) : "0");
     setText(n.row.querySelector(".tstate"), fileLabel(f), true);
     setText(n.row.querySelector(".tsize"), fmtBytes(f.size), true);
@@ -582,6 +607,10 @@ function onPanelClick(panel, e) {
     const path = toggle.dataset.folder;
     if (panel.collapsed.has(path)) panel.collapsed.delete(path); else panel.collapsed.add(path);
     if (panel.data) updateTree(panel, panel.data);
+    return;
+  }
+  if (e.target.closest("[data-refresh]")) {
+    loadFiles(panel.id);
     return;
   }
   const bulk = e.target.closest("[data-bulk]");
@@ -907,7 +936,15 @@ async function refresh() {
     connectionLost = true;
   }
   render();
-  if (state && !connectionLost) await Promise.all([...openPanels.keys()].map(loadFiles));
+  if (state && !connectionLost) {
+    // Finished folders are read from disk: load them once (or with Refresh),
+    // not every poll, so an open list doesn't keep array disks spinning.
+    const live = [...openPanels.values()].filter((p) => {
+      const job = state.jobs.find((j) => j.id === p.id);
+      return !(p.data && p.data.finished && job && !ACTIVE.has(job.status) && job.status !== "paused");
+    });
+    await Promise.all(live.map((p) => loadFiles(p.id)));
+  }
   pollTimer = setTimeout(refresh, document.hidden ? 5000 : 1500);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

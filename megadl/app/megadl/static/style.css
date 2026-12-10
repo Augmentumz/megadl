@@ -209,6 +209,7 @@ h2 { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
 .job[data-status="failed"] .job-state { color: var(--brick); }
 .job[data-status="waiting"] .job-state { color: var(--amber-text); }
 .job-error { grid-column: 2 / -1; color: var(--brick); font-size: 13px; margin: 2px 0 0; }
+.job-error.note { color: var(--amber-text); }
 .job-pct { font-size: 22px; font-weight: 500; letter-spacing: -0.01em; min-width: 4.2ch; text-align: right; }
 .job[data-status="completed"] .job-pct { color: var(--sage); }
 .job-actions { display: flex; gap: 2px; justify-content: flex-end; }
@@ -357,6 +358,11 @@ legend { font-weight: 600; padding: 0 0 8px; }
 .files-order { display: flex; align-items: center; gap: 6px; margin: 0 6px 0 0; font-weight: 400; font-size: 13px; color: var(--muted); }
 .files-order select { padding: 4px 8px; font-size: 13px; }
 .trow[data-state="INLINE"] .tstate { color: var(--text); }
+.files-panel.finished .trow input[type="checkbox"] { visibility: hidden; }
+.trow[data-state="MISSING"] .tname { color: var(--muted); text-decoration: line-through; }
+.trow[data-state="MISSING"] .tstate { color: var(--brick); }
+.trow[data-state="SKIPPED"] .tname { color: var(--muted); }
+.files-refresh { padding: 4px 10px; font-size: 13px; }
 .radio { display: flex; gap: 10px; align-items: flex-start; font-weight: 400; margin: 10px 0 0; cursor: pointer; }
 .radio input { margin: 4px 0 0; accent-color: var(--amber); }
 .radio b { font-weight: 500; }

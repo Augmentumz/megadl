@@ -61,3 +61,13 @@ POLL_INTERVAL = _env_float("POLL_INTERVAL", 1.5)
 RECOVERY_GRACE_SECONDS = _env_float("RECOVERY_GRACE_SECONDS", 60)
 
 LOG_LEVEL = _env("LOG_LEVEL", "INFO").upper()
+
+# How long MEGAcmd may take to open a link (for a folder: log in to it and
+# list every file) before MegaDL stops waiting for the command itself.
+# MEGAcmd keeps working in the background, so MegaDL then keeps watching for
+# the download to start rather than failing it.
+FOLDER_OPEN_TIMEOUT = _env_int("FOLDER_OPEN_TIMEOUT", 1800)
+FILE_OPEN_TIMEOUT = _env_int("FILE_OPEN_TIMEOUT", 300)
+
+# Seconds to wait before each automatic retry after a temporary MEGA error.
+RETRY_DELAYS = [int(x) for x in _env("RETRY_DELAYS", "20,60,180").split(",") if x.strip().isdigit()]

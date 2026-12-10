@@ -50,7 +50,7 @@ GitHub rebuilds the MegaDL image whenever the code changes, and every Monday to 
 ## Using it
 
 1. **Add downloads:** paste links into the box, check the **Save to** folder (click it to choose another), and click **Add downloads**. For a password-protected link, click **Link has a password?** first.
-2. **Choose files in a folder:** click the arrow next to a folder download. Unticked files are held back, and dropped once the ticked files have finished. You can re-tick them until then.
+2. **Choose files in a folder:** click the arrow next to a folder download. Unticked files are held back, and dropped once the ticked files have finished. You can re-tick them until then. After a folder finishes, the same arrow shows what was downloaded, what was skipped, and anything you've since moved or deleted.
 3. **Set the order:** folders download top to bottom by default, in the order the file list shows, with files waiting their turn marked **In line**. In **Settings > Folder download order** you can choose **MEGA's order** instead, or change **Files at once**. To change one folder only, use **Order** at the top of its file list.
 4. **Control downloads:** use the play/pause and trash buttons on each row.
 5. **Limit speed:** pick a value from **Limit** in the top bar, or choose **Custom…** to type an exact one.
@@ -61,6 +61,7 @@ A download showing **Retrying** usually means MEGA's transfer quota ran out. It 
 ## Troubleshooting
 
 - **Logs:** container log on the Docker tab (MegaDL icon, then **Logs**). MEGAcmd's own log is `appdata/megadl/.megaCmd/megacmdserver.log`.
+- **A download fails at "Reading folder":** read the red message under it. Temporary MEGA problems (busy servers, rate limits, network hiccups) are retried automatically up to three times, with an amber note showing when. A red message means MEGA gave a permanent answer, such as the link being removed or its key being wrong. Very large folders can take many minutes to open; MegaDL waits up to 30 minutes (`FOLDER_OPEN_TIMEOUT`, in seconds).
 - **"MEGAcmd didn't start":** change the Appdata path to your pool directly, for example `/mnt/cache/appdata/megadl`.
 - **Files not visible over SMB:** keep PUID/PGID at `99`/`100` and file/folder permissions at `666`/`777`.
 - **Connection keeps dropping over a VPN** (for example UniFi WiFiman): your router's security scanner may be blocking it. Remove the block in the router's security settings, or move MegaDL to another port.

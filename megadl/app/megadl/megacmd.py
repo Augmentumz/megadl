@@ -254,15 +254,19 @@ class MegaCmd:
         return rc == 0, clean_message(out, err)
 
     # --------------------------------------------------------------- transfers
-    def get(self, link, dest_dir, password=None):
-        """Queue a public link download. Returns (ok, message)."""
+    def get(self, link, dest_dir, password=None, timeout=180):
+        """Queue a public link download. Returns (ok, message, timed_out).
+
+        For a folder link this only returns once MEGAcmd has logged in to the
+        folder and listed its files, which can take minutes for big folders.
+        """
         dest = dest_dir if dest_dir.endswith("/") else dest_dir + "/"
         args = ["-q", "--ignore-quota-warn"]
         if password:
             args.append(f"--password={password}")
         args += [link, dest]
-        rc, out, err = self.run("get", *args, timeout=180)
-        return rc == 0, clean_message(out, err)
+        rc, out, err = self.run("get", *args, timeout=timeout)
+        return rc == 0, clean_message(out, err), rc == 124
 
     def transfers(self, completed=False, limit=100000):
         args = ["--only-downloads", f"--limit={limit}",

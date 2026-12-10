@@ -207,6 +207,29 @@ def cmd_get(args):
     if "bad" in link:
         err("Failed to get public node: Invalid argument", 9)
         return
+    if "gone" in link:
+        err(f"Failed to access folder link {link}: Not found", 9)
+    if "busy" in link:
+        with Locked() as s:
+            tries = s.setdefault("busy_tries", {})
+            tries[link] = tries.get(link, 0) + 1
+            n = tries[link]
+        if n <= 2:
+            err(f"Failed to access folder link {link}: Rate limit exceeded", 9)
+    if "slowread" in link:
+        # Like MEGAcmd: the server keeps opening the folder even if this
+        # client is stopped. The child finishes the job after 8 seconds.
+        if os.fork() == 0:
+            os.setsid()
+            time.sleep(8)
+            _queue(link, dest, flags)
+            os._exit(0)
+        time.sleep(60)
+        return
+    _queue(link, dest, flags)
+
+
+def _queue(link, dest, flags):
     if not os.path.isdir(dest):
         err(f"{dest} is not a valid Download Folder", 9)
     folder = "/folder/" in link or "#F!" in link

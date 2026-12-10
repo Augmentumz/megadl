@@ -142,6 +142,7 @@ class Manager:
         self.max_tag = 0
         self.poll_error = None
         self._server_pid = None
+        self._attempts = {}        # job id -> attempt number for automatic retries
         self._needs_setup = True
         self._recovery_done = False
         self._ticks = 0
@@ -151,6 +152,11 @@ class Manager:
             if job["status"] in IN_MEGA:
                 rt = self._runtime(job["id"])
                 rt.recover = True
+            elif job["status"] == COMPLETED and (
+                    job["done_bytes"] != job["total_bytes"] or job["files_done"] != job["files_total"]):
+                # Repair finished downloads saved with stale progress by 1.2.1
+                # and earlier: a finished download has all its ticked files.
+                self._save(job["id"], done_bytes=job["total_bytes"], files_done=job["files_total"])
         for job in sorted(self.jobs.values(), key=lambda j: j["id"]):
             if job["status"] == QUEUED:
                 self.submit_q.put(job["id"])
@@ -203,6 +209,15 @@ class Manager:
         """Files of a folder download, for the expandable file list."""
         with self.lock:
             job = self._job(job_id)
+            if job["status"] not in UNFINISHED:
+                finished = dict(job)
+                finished["_order"] = self._order(job)
+            else:
+                finished = None
+        if finished is not None:
+            return finished_files(finished)  # reads the disk, so outside the lock
+        with self.lock:
+            job = self._job(job_id)
             rt = self.rt.get(job_id)
             skipped = unticked(job)
             window = self._order_window(job, rt) if rt else None
@@ -230,6 +245,7 @@ class Manager:
             "editable": status in UNFINISHED,
             "reading": status in (QUEUED, STARTING) or (status in IN_MEGA and not files),
             "order": order,
+            "finished": False,
         }
 
     def select_files(self, job_id, rels, selected):
@@ -476,6 +492,7 @@ class Manager:
     def _requeue(self, job_id):
         job = self._job(job_id)
         self.ghosts.pop(job_id, None)  # a timed-out attempt must not cancel the retry
+        self._attempts.pop(job_id, None)
         rt = self._runtime(job_id)
         rt.tags.clear()
         rt.speed = 0.0
@@ -528,6 +545,8 @@ class Manager:
             "files_skipped": job.get("files_skipped") or 0,
             "order": self._order(job),
             "error": job["error"],
+            # a message on a job that isn't failed, e.g. "trying again in 1 minute"
+            "note": bool(job["error"]) and job["status"] in (QUEUED, STARTING),
             "can_delete_files": bool(root and not job["preexisting"] and os.path.lexists(root)),
             "created_at": job["created_at"],
             "completed_at": job["completed_at"],
@@ -870,6 +889,8 @@ class Manager:
                 fields["completed_at"] = time.time()
                 fields["error"] = None
             if status in (COMPLETED, FAILED):
+                if job.get("kind") == "folder":
+                    fields["manifest"] = json.dumps(manifest(job, rt, skipped))
                 # Unticked files were only held; drop them now.
                 actions["cancel"].update(
                     tag for tag, t in rt.tags.items()
@@ -885,11 +906,12 @@ class Manager:
 
         fields["status"] = status
         important = status != job["status"] or fields.get("error") != job.get("error")
+        job.update(fields)
         if important or now - rt.persist_t >= 5:
+            # Write every field, not just the ones that changed since the last
+            # in-memory update: those updates were never saved to disk.
             rt.persist_t = now
-            self._save(job["id"], **fields)
-        else:
-            job.update(fields)  # keep memory fresh, write to disk later
+            self.store.update_job(job["id"], **fields)
 
     def _hold_new_files(self, job_id, dest):
         """Pause a new download's files the moment MEGAcmd lists them.
@@ -1003,35 +1025,192 @@ class Manager:
             rt.finished_since = None
             self._save(job_id, status=STARTING, submitted_at=time.time(), error=None)
 
-        ok, message = self.mega.get(link, dest, password)
-        if not ok:
-            with self.lock:
-                self._save(job_id, status=FAILED,
-                           error=message or "MEGA refused the link. Check that it is complete.")
+        folder = is_folder_link(link)
+        ok, message, timed_out = self.mega.get(
+            link, dest, password,
+            timeout=config.FOLDER_OPEN_TIMEOUT if folder else config.FILE_OPEN_TIMEOUT)
+        if timed_out:
+            # MEGAcmd is still opening the link in the background; the poller
+            # will pick the download up when it starts.
+            log.info("Job %s: MEGAcmd is still opening the link; waiting for it", job_id)
+        elif not ok:
+            self._fail_or_retry(job_id, message or "MEGA refused the link.")
             return
         self._hold_new_files(job_id, dest)
 
-        timeout = 900 if is_folder_link(link) else 120
+        timeout = config.FOLDER_OPEN_TIMEOUT if folder else config.FILE_OPEN_TIMEOUT
         deadline = time.monotonic() + timeout
         while not self.stop_event.is_set() and time.monotonic() < deadline:
             with self.lock:
                 job = self.jobs.get(job_id)
                 rt = self.rt.get(job_id)
                 if job is None or rt is None or rt.tags or job["status"] != STARTING:
+                    if rt is not None and rt.tags:
+                        self._attempts.pop(job_id, None)  # it started
                     return
             self.stop_event.wait(0.5)
         if self.stop_event.is_set():
             return
         with self.lock:
             job = self.jobs.get(job_id)
-            if job and job["status"] == STARTING and not self.rt[job_id].tags:
-                log.warning("Job %s: no transfer appeared within %ss", job_id, timeout)
+            if not job or job["status"] != STARTING or self.rt[job_id].tags:
+                return
+            log.warning("Job %s: no transfer appeared within %ss", job_id, timeout)
+            last_try = self._attempts.get(job_id, 1) >= 1 + len(config.RETRY_DELAYS)
+            if last_try:
                 # Treat late transfers like those of a deleted job (cancel them).
                 now = time.monotonic()
                 self.ghosts[job_id] = (dict(job), self.rt[job_id], now + GHOST_TTL, now)
                 self.rt[job_id] = JobRuntime()
-                self._save(job_id, status=FAILED,
-                           error="MEGA didn't start this download. Use Retry.")
+        self._fail_or_retry(job_id, "MEGA took too long to start this download.")
+
+    def _fail_or_retry(self, job_id, message):
+        """Retry temporary MEGA errors a few times, otherwise fail the job.
+
+        Retries are scheduled with a timer instead of sleeping here, so the
+        other links in the queue keep going meanwhile.
+        """
+        kind, explanation = classify_error(message)
+        with self.lock:
+            if job_id not in self.jobs:
+                return
+            attempt = self._attempts.get(job_id, 1)
+            delays = config.RETRY_DELAYS
+            if kind == "temporary" and attempt <= len(delays):
+                delay = delays[attempt - 1]
+                self._attempts[job_id] = attempt + 1
+                self._save(job_id, status=QUEUED, submitted_at=None, error=(
+                    f"Couldn't open the link ({mega_reason(message)}). Trying again in "
+                    f"{_wait_text(delay)} (try {attempt + 1} of {len(delays) + 1})."))
+                log.info("Job %s: temporary error, retrying in %ss: %s", job_id, delay, message)
+                timer = threading.Timer(delay, self.submit_q.put, args=(job_id,))
+                timer.daemon = True
+                timer.start()
+                return
+            self._attempts.pop(job_id, None)
+            if kind == "permanent":
+                error = explanation if explanation == message else f"{explanation} (MEGA: {mega_reason(message)})"
+            elif attempt > 1:
+                error = f"{mega_reason(message)}. Tried {attempt} times. Use Retry to try again."
+            else:
+                error = f"{mega_reason(message)}. Use Retry to try again."
+            self._save(job_id, status=FAILED, error=error)
+
+
+# MEGA errors that won't go away by trying again, with a plain explanation.
+# Matched against MEGAcmd's messages ("Failed to access folder link ...:
+# Not found") and the SDK's error texts (MegaError::getErrorString).
+PERMANENT_ERRORS = (
+    (("Terms of Service", "Blocked"), "MEGA has taken this link down."),
+    (("Not found",), "MEGA says this link doesn't exist. It may have been removed, or the link is incomplete."),
+    (("Need a password",), "This link needs a password. Remove it, then add it again using \"Link has a password?\"."),
+    (("Invalid key", "Decryption error", "key is missing or wrong", "Key not valid", "Incomplete",
+      "might be incorrect", "Invalid link", "Invalid argument"),
+     "The link's key (the part after #) is missing or wrong. Copy the whole link and add it again."),
+    (("Expired",), "This link has expired."),
+    (("Access denied",), "MEGA refused access to this link."),
+    (("Insufficient disk space", "Write not allowed", "valid Download Folder", "must be an existing folder"),
+     "MegaDL can't write to the download folder. It may be full, or the share's permissions block it."),
+    (("Failed permanently",), "MEGA can't provide this link."),
+    (("can't take a value",), None),  # our own message about unsafe values: show as is
+)
+
+
+def mega_reason(message):
+    """"Failed to access folder link https://...: Not found" -> "Not found"."""
+    m = re.match(r"^Failed to [^:]*?(?:https?://\S+)?: (.+)$", (message or "").strip())
+    return (m.group(1) if m else (message or "")).strip().rstrip(".")
+
+
+def classify_error(message):
+    """("permanent", explanation) or ("temporary", None) for a MEGAcmd error.
+
+    Anything not known to be permanent is retried a few times: busy
+    servers ("Request failed, retrying", "Rate limit exceeded", "Too many
+    requests", "Temporarily not available"), network trouble and timeouts.
+    """
+    text = message or ""
+    for needles, explanation in PERMANENT_ERRORS:
+        if any(n.lower() in text.lower() for n in needles):
+            return "permanent", explanation or text
+    return "temporary", None
+
+
+def manifest(job, rt, skipped):
+    """The file list of a finished folder download, kept after restarts."""
+    latest = {}
+    for tag, t in rt.tags.items():
+        rel = rel_path(job, t.path)
+        if rel is not None and (rel not in latest or tag > latest[rel][0]):
+            latest[rel] = (tag, t)
+    out = []
+    for rel, (_tag, t) in sorted(latest.items()):
+        held = t.state != "COMPLETED" and rel in skipped
+        out.append({"path": rel, "size": t.total, "state": "SKIPPED" if held else t.state})
+    return out
+
+
+MAX_LISTED = 20000
+
+
+def finished_files(job):
+    """List a finished folder download, checked against what's on disk.
+
+    Uses the list saved when it finished; downloads that finished before
+    lists were saved are read from the folder instead.
+    """
+    root = job.get("root_path")
+    try:
+        entries = json.loads(job.get("manifest") or "null")
+    except ValueError:
+        entries = None
+    source, truncated = "saved", False
+    if entries is None:
+        source, entries = "disk", []
+        if root and os.path.isdir(root):
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                for name in filenames:
+                    if name.startswith("."):
+                        continue  # hidden and temporary files
+                    rel = os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")
+                    entries.append({"path": rel, "state": "COMPLETED"})
+                if len(entries) >= MAX_LISTED:
+                    truncated = True
+                    break
+    files = []
+    for e in entries[:MAX_LISTED]:
+        rel, state, size = e.get("path"), e.get("state", "COMPLETED"), e.get("size") or 0
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        if state != "SKIPPED" and root:
+            try:
+                size = os.stat(os.path.join(root, *rel.split("/"))).st_size
+                on_disk = True
+            except OSError:
+                on_disk = False
+            if state == "COMPLETED" and not on_disk:
+                state = "MISSING"  # moved or deleted since
+        done = state == "COMPLETED"
+        files.append({"path": rel, "size": size, "done": size if done else 0,
+                      "percent": 100.0 if done else 0.0, "state": state,
+                      "selected": state != "SKIPPED", "in_line": False})
+    files.sort(key=lambda f: f["path"].casefold())
+    return {
+        "files": files,
+        "editable": False,
+        "reading": False,
+        "order": job.get("_order", ORDER_TOP),
+        "finished": True,
+        "location": paths.display(root) if root else None,
+        "source": source,
+        "preexisting": bool(job.get("preexisting")),
+        "truncated": truncated or len(entries) > MAX_LISTED,
+    }
+
+
+def _wait_text(seconds):
+    return f"{seconds} seconds" if seconds < 90 else f"{round(seconds / 60)} minutes"
 
 
 def _name_from_link(link):
